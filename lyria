@@ -1,0 +1,154 @@
+Google 원문에서도 Lyria는 response_modalities=["AUDIO","TEXT"]로 호출한 뒤 응답의 inline_data를 파일로 저장하라고 되어 있다. 즉 음악은 응답 안에 바이너리/베이스64 형태로 들어오고, 네가 파일로 저장해야 한다
+
+Lyria 저장
+
+OpenRouter 오디오 문서상, 오디오 출력은 modalities와 audio 설정을 넣고, 스트리밍이면 delta.audio.data에 base64 청크가 온다. 다 합쳐서 디코드한 뒤 파일로 써야 한다.
+
+다만 Lyria는 Google 원문 기준으로 generateContent 응답의 inline_data로도 온다. OpenRouter가 이를 정규화해 줄 수 있으므로, 네 debug.json에서 먼저 아래 키들을 확인해봐.
+
+choices[0].message.audio
+choices[0].message.images 같은 멀티모달 필드류
+choices[0].message.content
+choices[0].message 전체
+스트리밍이면 delta.audio.data
+
+Google 문서상 Lyria 3 Clip은 MP3, Lyria 3 Pro는 MP3/WAV 출력이 가능하고, 예제는 part.inline_data.data를 바로 파일에 쓴다.
+
+아래처럼 파싱하면 된다.
+
+import os
+import json
+import base64
+import requests
+
+def save_audio_from_openrouter_response(result_json, out_prefix="lyria_output"):
+    msg = result_json["choices"][0]["message"]
+
+    # 1) 혹시 OpenRouter가 audio 객체로 정규화했는지 확인
+    audio_obj = msg.get("audio")
+    if isinstance(audio_obj, dict) and audio_obj.get("data"):
+        audio_b64 = audio_obj["data"]
+        fmt = audio_obj.get("format", "mp3")
+        audio_bytes = base64.b64decode(audio_b64)
+        out_path = f"{out_prefix}.{fmt}"
+        with open(out_path, "wb") as f:
+            f.write(audio_bytes)
+        return out_path
+
+    # 2) content 안에 data URL / base64가 들어온 경우 탐색
+    content = msg.get("content")
+    if isinstance(content, list):
+        for part in content:
+            # text part
+            if isinstance(part, dict):
+                # OpenAI-ish style
+                if part.get("type") == "output_audio" and part.get("audio", {}).get("data"):
+                    audio_b64 = part["audio"]["data"]
+                    fmt = part["audio"].get("format", "mp3")
+                    audio_bytes = base64.b64decode(audio_b64)
+                    out_path = f"{out_prefix}.{fmt}"
+                    with open(out_path, "wb") as f:
+                        f.write(audio_bytes)
+                    return out_path
+
+                # Gemini-ish normalized inline data
+                if part.get("inline_data", {}).get("data"):
+                    mime = part["inline_data"].get("mime_type", "audio/mpeg")
+                    audio_b64 = part["inline_data"]["data"]
+                    ext = "mp3" if "mpeg" in mime else "wav"
+                    audio_bytes = base64.b64decode(audio_b64)
+                    out_path = f"{out_prefix}.{ext}"
+                    with open(out_path, "wb") as f:
+                        f.write(audio_bytes)
+                    return out_path
+
+    raise ValueError("응답에서 오디오 데이터를 찾지 못했습니다. debug.json 구조를 확인하세요.")
+
+Lyria 요청 자체도 오디오 모달리티를 명시
+
+OpenRouter 오디오 출력 문서상 오디오 응답을 원하면 modalities와 audio 설정을 넣어야 한다. 다만 이 문서는 일반 음성 출력용 예시라서 Lyria에 그대로 100% 동일 적용된다고 단정할 수는 없고, Google 원문처럼 AUDIO/TEXT 응답을 요구하는 개념은 반드시 반영해야 한다.
+
+payload = {
+    "model": "google/lyria-3-clip-preview",
+    "messages": [
+        {"role": "user", "content": "Create a 30-second cinematic ambient music track with soft piano and distant choir."}
+    ],
+    "modalities": ["text", "audio"],
+    "audio": {
+        "format": "mp3"
+    },
+    "stream": True
+}
+
+그리고 스트리밍으로 받으면서 delta.audio.data를 합쳐 저장:
+import requests, json, base64
+
+def generate_lyria_clip_openrouter():
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/video_lab",
+        "X-Title": "Video Lab"
+    }
+    payload = {
+        "model": "google/lyria-3-clip-preview",
+        "messages": [
+            {"role": "user", "content": "Create a 30-second cinematic ambient music track with soft piano and distant choir."}
+        ],
+        "modalities": ["text", "audio"],
+        "audio": {"format": "mp3"},
+        "stream": True
+    }
+
+    r = requests.post(url, headers=headers, json=payload, stream=True, timeout=600)
+    r.raise_for_status()
+
+    audio_chunks = []
+    text_chunks = []
+
+    for line in r.iter_lines():
+        if not line:
+            continue
+        s = line.decode("utf-8")
+        if not s.startswith("data: "):
+            continue
+        data = s[6:]
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        delta = chunk["choices"][0].get("delta", {})
+
+        if "audio" in delta and delta["audio"].get("data"):
+            audio_chunks.append(delta["audio"]["data"])
+
+        if "content" in delta and delta["content"]:
+            text_chunks.append(delta["content"])
+
+    if audio_chunks:
+        audio_bytes = base64.b64decode("".join(audio_chunks))
+        with open("lyria_clip.mp3", "wb") as f:
+            f.write(audio_bytes)
+        print("saved: lyria_clip.mp3")
+
+    print("text:", "".join(text_chunks))
+
+OpenRouter의 오디오 출력 스트리밍 방식에 맞춘 거라, 네가 “파일이 안 생김” 문제를 가장 직접적으로 해결하는 쪽
+
+지금 당장 가야 할 순서는:
+
+음악 파이프라인 먼저 완성: Lyria 응답 저장기 확정
+비디오는 OpenRouter 알파 승인 여부 확인
+승인 전까지는 네 파이프라인 인터페이스를 아래처럼 추상화
+
+class VideoGenerator:
+    def submit(self, prompt: str, duration: int = 8) -> str:
+        """job_id 반환"""
+        raise NotImplementedError
+
+    def poll(self, job_id: str) -> dict:
+        """status, asset_url 반환"""
+        raise NotImplementedError
+
+    def download(self, asset_url: str, out_path: str) -> str:
+        raise NotImplementedError
